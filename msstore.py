@@ -239,12 +239,46 @@ def show(app_id: str) -> None:
     print(json.dumps(sub, indent=2, ensure_ascii=False))
 
 
-def load_listings(folder: Path) -> dict[str, tuple[dict[str, Any], Path]]:
+def check_listing(fields: dict[str, Any], source: Path, images: bool) -> None:
+    """Stops at a listing file that cannot be submitted as it is."""
+    for field in TEXT_FIELDS:
+        if not isinstance(fields.get(field, ""), str):
+            raise SystemExit(f"{source}: {field} must be a string")
+    for field in LIST_FIELDS:
+        value = fields.get(field, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise SystemExit(f"{source}: {field} must be a list of strings")
+    for field in sorted(fields.keys() - TEXT_FIELDS.keys() - LIST_FIELDS.keys() - {"screenshots"}):
+        print(f"warning: {source}: unknown field {field} is ignored", flush=True)
+    if not images:
+        return
+    shots = fields.get("screenshots", [])
+    if not isinstance(shots, list) or not all(
+        isinstance(shot, dict) and isinstance(shot.get("file"), str) for shot in shots
+    ):
+        raise SystemExit(f"{source}: each of the screenshots needs a file")
+    names = set()
+    for shot in shots:
+        path = (source.parent / shot["file"]).resolve()
+        if not path.is_file():
+            raise SystemExit(f"{source}: no screenshot {shot['file']}")
+        # They are uploaded into one folder per language.
+        if path.name in names:
+            raise SystemExit(f"{source}: the screenshots need different file names: {path.name}")
+        names.add(path.name)
+
+
+def load_listings(folder: Path, images: bool) -> dict[str, tuple[dict[str, Any], Path]]:
     """The listing files in `folder`, by language ("en-us": (fields, file))."""
     listings = {}
     for path in sorted(folder.glob("*.toml")):
         with path.open("rb") as file:
-            listings[path.stem.lower()] = (tomllib.load(file), path)
+            try:
+                fields = tomllib.load(file)
+            except (tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
+                raise SystemExit(f"{path}: {err}") from None
+        check_listing(fields, path, images)
+        listings[path.stem.lower()] = (fields, path)
     if not listings:
         raise SystemExit(f"no listing files (*.toml) in {folder}")
     return listings
@@ -284,8 +318,6 @@ def apply_listing(
             kept.append(image)
         for shot in shots:
             path = (source.parent / shot["file"]).resolve()
-            if not path.is_file():
-                raise SystemExit(f"{source}: no screenshot {shot['file']}")
             name = f"{source.stem}/{path.name}"
             files[name] = path
             kept.append(
@@ -340,51 +372,64 @@ def submit(
     commit: bool,
 ) -> None:
     """Makes, fills and (unless told not to) commits a new submission."""
+    # Before anything is made: a draft left behind by a mistake in a file
+    # would stop the next submit.
+    new_listings = load_listings(listing_dir, images) if listing_dir else {}
     token = store_token()
     app = app_info(token, app_id)
     pending = app.get("pendingApplicationSubmission")
     if pending:
         raise SystemExit(
-            f"the app has a pending submission ({pending['id']}): finish it in Partner Center, "
-            "or delete it with the discard command"
+            f"the app has a pending submission ({pending['id']}): commit it with the commit "
+            "command, or delete it with the discard command"
         )
     sub = request("POST", f"{API}/applications/{app_id}/submissions", token=token)
     submission_id = sub["id"]
     upload_url = sub.pop("fileUploadUrl")
     mask(upload_url)
     print(f"new submission {submission_id}", flush=True)
-    files: dict[str, Path] = {}
+    try:
+        files: dict[str, Path] = {}
 
-    if packages:
-        # The new packages replace every package of the last submission.
-        for old in sub.get("applicationPackages", []):
-            old["fileStatus"] = "PendingDelete"
-    for package in packages:
-        sub.setdefault("applicationPackages", []).append(
-            {
-                "fileName": package.name,
-                "fileStatus": "PendingUpload",
-                "minimumDirectXVersion": "None",
-                "minimumSystemRam": "None",
-            }
+        if packages:
+            # The new packages replace every package of the last submission.
+            for old in sub.get("applicationPackages", []):
+                old["fileStatus"] = "PendingDelete"
+        for package in packages:
+            sub.setdefault("applicationPackages", []).append(
+                {
+                    "fileName": package.name,
+                    "fileStatus": "PendingUpload",
+                    "minimumDirectXVersion": "None",
+                    "minimumSystemRam": "None",
+                }
+            )
+            files[package.name] = package
+            print(f"package: {package.name}")
+
+        if new_listings:
+            listings = sub.setdefault("listings", {})
+            for language, (fields, source) in new_listings.items():
+                entry = listings.setdefault(language, {"baseListing": {}, "platformOverrides": {}})
+                changed = apply_listing(
+                    entry.setdefault("baseListing", {}), fields, source, images, files
+                )
+                print(f"listing {language}: {', '.join(changed) or 'no changes'}")
+
+        body, headers = json_body(sub)
+        request(
+            "PUT", f"{API}/applications/{app_id}/submissions/{submission_id}",
+            token=token, body=body, headers=headers,
         )
-        files[package.name] = package
-        print(f"package: {package.name}")
-
-    if listing_dir:
-        listings = sub.setdefault("listings", {})
-        for language, (fields, source) in load_listings(listing_dir).items():
-            entry = listings.setdefault(language, {"baseListing": {}, "platformOverrides": {}})
-            changed = apply_listing(entry.setdefault("baseListing", {}), fields, source, images, files)
-            print(f"listing {language}: {', '.join(changed) or 'no changes'}")
-
-    body, headers = json_body(sub)
-    request(
-        "PUT", f"{API}/applications/{app_id}/submissions/{submission_id}",
-        token=token, body=body, headers=headers,
-    )
-    if files:
-        upload(upload_url, files)
+        if files:
+            upload(upload_url, files)
+    except BaseException:
+        print(
+            f"the submission {submission_id} is left unfinished: "
+            "delete it with the discard command before the next submit",
+            flush=True,
+        )
+        raise
     if not commit:
         print(
             "left as a draft. Partner Center shows an API submission's changes only once it "

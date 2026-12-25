@@ -189,6 +189,43 @@ class SubmitTest(StoreTest):
         self.assertIn("POST commit", self.store.log)
         self.assertNotIn(SECRET, output)
 
+    def test_a_wrong_listing_file_leaves_no_draft_behind(self) -> None:
+        # A pending submission stops every later submit until it is discarded.
+        for toml, reason in [
+            ("title = ", "en-us.toml"),
+            ('[[screenshots]]\nfile = "missing.png"\n', "missing.png"),
+            ('[[screenshots]]\ncaption = "no file"\n', "screenshots"),
+            ('features = "one"\n', "features"),
+            ("title = 1\n", "title"),
+        ]:
+            with self.subTest(toml=toml):
+                self.store.log.clear()
+                self.store.pending = None
+                _output, failure = self.submit_listing(toml, "--images")
+                self.assertIn(reason, failure)
+                self.assertNotIn("POST submissions", self.store.log)
+
+    def test_an_unknown_field_is_pointed_out(self) -> None:
+        output, failure = self.submit_listing('release_note = "typo"\n')
+        self.assertEqual(failure, "")
+        self.assertIn("release_note", output)
+
+    def test_screenshots_of_the_same_name_do_not_replace_each_other(self) -> None:
+        self.write("listings/a/1.png", "first")
+        self.write("listings/b/1.png", "second")
+        _output, failure = self.submit_listing(
+            '[[screenshots]]\nfile = "a/1.png"\n[[screenshots]]\nfile = "b/1.png"\n', "--images"
+        )
+        self.assertIn("1.png", failure)
+        self.assertNotIn("POST submissions", self.store.log)
+
+    def test_a_failure_halfway_tells_how_to_go_on(self) -> None:
+        self.store.failures["PUT submission"] = [400]
+        output, failure = self.submit_listing('title = "New"\n')
+        self.assertIn("HTTP 400", failure)
+        self.assertIn("discard", output + failure)
+        self.assertNotIn("POST commit", self.store.log)
+
     def test_the_upload_url_stays_out_of_the_failures(self) -> None:
         for status in (403, 0):
             with self.subTest(status=status):
@@ -241,6 +278,12 @@ class FailureTest(StoreTest):
         self.store.statuses = ["PendingCommit", "CommitStarted", "CommitFailed"]
         _output, failure = self.run_command("commit")
         self.assertIn("failed", failure)
+
+    def test_a_pending_submission_points_to_the_commands(self) -> None:
+        self.store.pending = {"id": "sub-2"}
+        _output, failure = self.submit_listing('title = "New"\n')
+        self.assertIn("commit command", failure)
+        self.assertIn("discard command", failure)
 
 
 if __name__ == "__main__":
