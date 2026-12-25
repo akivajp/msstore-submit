@@ -150,7 +150,9 @@ class StoreTest(unittest.TestCase):
                 msstore.main()
             except SystemExit as err:
                 failure = str(err.code) if err.code else ""
-        return output.getvalue(), failure
+        # In a job, GitHub takes these lines out of the log and hides the values.
+        lines = output.getvalue().splitlines(keepends=True)
+        return "".join(line for line in lines if not line.startswith("::add-mask::")), failure
 
     def write(self, name: str, text: str) -> Path:
         path = self.folder / name
