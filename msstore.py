@@ -19,7 +19,7 @@ Commands:
            edited there can no longer be changed through the API), so look
            at the printed changes, then use the commit command.
   commit   Commits the pending submission (a draft left by submit
-           --no-commit, looked at in Partner Center) and follows it.
+           --no-commit, looked at with show) and follows it.
   discard  Deletes the pending submission (a draft or a failed one).
 
 Listing files (one TOML file per language, named after it: en-us.toml,

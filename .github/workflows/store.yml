@@ -43,7 +43,7 @@ on:
         type: boolean
         default: false
       commit:
-        description: "submit: commit the submission (false leaves it as a draft in Partner Center)"
+        description: "submit: commit the submission (false leaves it as a draft; see the commit command)"
         required: false
         type: boolean
         default: false
