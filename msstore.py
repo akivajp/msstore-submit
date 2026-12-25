@@ -43,6 +43,7 @@ of the last submission:
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -83,6 +84,23 @@ LIST_FIELDS = {"features": "features", "keywords": "keywords"}
 # How long to follow a commit, and how often to look.
 COMMIT_TIMEOUT = 30 * 60
 POLL_INTERVAL = 20
+# The states a commit passes through before it is processed, and the ones
+# that mean the submission will not go on.
+COMMITTING = {"PendingCommit", "CommitStarted"}
+FAILED = {
+    "CommitFailed",
+    "PreProcessingFailed",
+    "CertificationFailed",
+    "PublishFailed",
+    "ReleaseFailed",
+    "Canceled",
+}
+
+# Failures that may pass, and how long to wait before each new try. Only
+# requests that are safe to send twice are tried again.
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+RETRY_METHODS = {"GET", "PUT"}
+RETRY_DELAYS = (5, 15, 45)
 
 
 def request(
@@ -92,19 +110,38 @@ def request(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
 ) -> Any:
-    """Sends a request and returns the JSON answer (None if empty)."""
+    """Sends a request and returns the JSON answer (None if empty).
+
+    A failure that may pass (a server error, a lost connection) is tried
+    again, unless the request could then be carried out twice.
+    """
     all_headers = dict(headers or {})
     if token:
         all_headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=body, method=method, headers=all_headers)
-    try:
-        with urllib.request.urlopen(req, timeout=300) as answer:
-            data = answer.read()
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", "replace")
-        # Never print a URL with a key in it (the upload URL).
-        shown = url.split("?", 1)[0]
-        raise SystemExit(f"{method} {shown}: HTTP {err.code}\n{detail}") from None
+    # Never print a URL with a key in it (the upload URL).
+    shown = url.split("?", 1)[0]
+    delays = list(RETRY_DELAYS) if method in RETRY_METHODS else []
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=300) as answer:
+                data = answer.read()
+            break
+        except urllib.error.HTTPError as err:
+            with err:
+                detail = err.read().decode("utf-8", "replace")
+            failure = f"HTTP {err.code}"
+            may_pass = err.code in RETRY_STATUSES
+        except (OSError, http.client.HTTPException) as err:
+            # Not the exception's text: it can hold the whole URL.
+            detail = str(err.reason) if isinstance(err, urllib.error.URLError) else ""
+            failure = type(err).__name__
+            may_pass = not isinstance(err, http.client.InvalidURL)
+        if not may_pass or not delays:
+            raise SystemExit(f"{method} {shown}: {failure}\n{detail}")
+        delay = delays.pop(0)
+        print(f"{method} {shown}: {failure}; trying again in {delay} s", flush=True)
+        time.sleep(delay)
     if not data:
         return None
     try:
@@ -285,10 +322,10 @@ def follow(token: str, app_id: str, submission_id: str) -> None:
         )
         state = status.get("status")
         print(f"status: {state}", flush=True)
-        if state == "CommitFailed":
+        if state in FAILED:
             details = json.dumps(status.get("statusDetails"), indent=2, ensure_ascii=False)
-            raise SystemExit(f"the commit failed:\n{details}")
-        if state != "CommitStarted":
+            raise SystemExit(f"the submission failed ({state}):\n{details}")
+        if state not in COMMITTING:
             return
         if time.monotonic() > deadline:
             raise SystemExit("the commit is still being processed; see Partner Center")
