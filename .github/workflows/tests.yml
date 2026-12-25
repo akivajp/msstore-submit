@@ -1,0 +1,19 @@
+# Runs the tests: a fake API on 127.0.0.1, never the Store.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # The python3 of the image, like store.yml.
+      - run: python3 -m unittest discover tests
